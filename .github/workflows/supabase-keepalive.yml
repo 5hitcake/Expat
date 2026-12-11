@@ -1,29 +1,49 @@
 name: Supabase keep-alive
 
-# Supabase's free tier pauses a project after 7 days without API activity.
-# This pings the REST API daily so the Board never gets auto-paused, even
-# accounting for a lag in how Supabase's own inactivity scan picks up
-# recent requests (a twice-weekly ping still triggered a pause warning).
-# Uses the same public anon key that's already shipped client-side in
-# board.js — read-only, RLS-protected.
+# Supabase's free tier pauses a project when it "does not receive sufficient
+# user database activity over the past week"; its docs say a few requests a
+# day are usually enough. One tiny read per day was not: the project still got
+# pause warnings and was paused on 4 Dec 2026, although every daily ping
+# returned HTTP 200. GitHub also starts scheduled runs hours late and skips
+# some days, so a single daily slot can leave gaps of almost two days.
+#
+# This runs four times a day and makes the same reads the Board makes when a
+# visitor opens it (posts and comments), so each run is a few real database
+# queries. Uses the same public publishable key that's already shipped
+# client-side in board.js (read-only, RLS-protected).
 
 on:
   schedule:
-    - cron: "0 8 * * *"
+    # Odd minutes, because GitHub delays or drops many runs queued at :00.
+    - cron: "17 1,7,13,19 * * *"
   workflow_dispatch:
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      SUPABASE_URL: https://lecciiekoeprcihwnquy.supabase.co
+      SUPABASE_KEY: sb_publishable_Ci5wrxnimzEsOshQfXVaDA_QM4YRZGq
     steps:
-      - name: Ping Supabase REST API
+      - name: Query the Board tables
         run: |
-          status=$(curl -s -o /dev/null -w "%{http_code}" \
-            "https://lecciiekoeprcihwnquy.supabase.co/rest/v1/board_posts?select=id&limit=1" \
-            -H "apikey: sb_publishable_Ci5wrxnimzEsOshQfXVaDA_QM4YRZGq" \
-            -H "Authorization: Bearer sb_publishable_Ci5wrxnimzEsOshQfXVaDA_QM4YRZGq")
-          echo "Supabase responded with HTTP $status"
-          if [ "$status" -ge 400 ]; then
-            echo "::error::Supabase keep-alive ping failed with HTTP $status"
-            exit 1
-          fi
+          failed=0
+          for path in \
+            "board_posts?select=id,created_at&order=created_at.desc&limit=5" \
+            "board_comments?select=id,created_at&order=created_at.asc&limit=5" \
+            "board_posts?select=*&order=created_at.desc&limit=20"
+          do
+            status=$(curl -s -o body.json -w "%{http_code}" \
+              --retry 3 --retry-delay 10 --retry-all-errors --max-time 30 \
+              "$SUPABASE_URL/rest/v1/$path" \
+              -H "apikey: $SUPABASE_KEY" \
+              -H "Authorization: Bearer $SUPABASE_KEY") || status=000
+            echo "GET /rest/v1/$path -> HTTP $status, $(wc -c < body.json 2>/dev/null || echo 0) bytes"
+            if [ "$status" = "000" ] || [ "$status" -ge 400 ]; then
+              echo "::error::Supabase request failed with HTTP $status (000 = no connection, usually means the project is paused)"
+              failed=1
+            fi
+            sleep 5
+          done
+          exit $failed
